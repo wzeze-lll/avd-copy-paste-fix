@@ -136,3 +136,8 @@ adb shell 'stop; start'   # 让 InputReader 重新读配置，约 15 秒
 
 文件名必须用**设备标识**（`Vendor_0627_Product_0001`），不能按设备名命名
 （`qwerty2.idc` 会被 `/vendor/usr/idc` 压过）。副作用：Wipe Data 后要重做。
+
+## License
+
+MIT
+
