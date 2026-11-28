@@ -118,8 +118,15 @@ python3 patch_vendor_keylayout.py "$IMG" --restore system.img.bak.YYYYMMDD-HHMMS
 ## 注意
 
 - 修改的是 SDK 共享系统镜像，所有使用该 system image 的 AVD 都会受影响。
-- `sdkmanager` 更新 system-images 包会覆盖补丁，需要重跑脚本。
+- 用同一个 system image 新建的 AVD 也会继承补丁；Wipe Data 只清 `/data` 里的 IDC，
+  不会影响镜像层。
+- `sdkmanager` 更新 system-images 包会覆盖补丁，需要重跑脚本；不要拿旧镜像的备份
+  去覆盖新版本镜像。
 - 修改前务必备份；不同镜像/不同 API 的布局可能不同，先用 `--dry-run`。
+- 部分镜像启用了严格的 dm-verity/AVB 校验，改完可能拒绝启动；本仓库只在 AOSP
+  `default` 镜像上实测，启动失败就用备份恢复。
+- 脚本只处理单 extent、单 4 KiB 数据块、inode 在 group 0 的 `qwerty.kl`；
+  布局不同会在 `--dry-run` 阶段报错，不会盲写。
 - 仅供本地开发和逆向调试使用。
 
 ## 附：不改镜像的 IDC 方案
