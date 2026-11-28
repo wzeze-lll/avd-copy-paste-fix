@@ -1,0 +1,138 @@
+# avd-copy-paste-fix
+
+在 macOS 上修复 Android 模拟器里 **⌘V / ⌘C 不工作**的问题。
+
+原因不是剪贴板同步，而是模拟器系统镜像的键盘布局 `qwerty.kl` 少了 `Ctrl` 和 `Meta`
+两个修饰键的映射：Mac 上按 ⌘V，模拟器发给 guest 的是 `KEY_LEFTCTRL + KEY_V`，
+但 Ctrl 在 keylayout 里查不到，被 InputReader 丢弃，Android 只看到一个孤立的 `V`，
+于是"粘贴"变成输入字母 `v`。
+
+这个仓库提供两种修法：
+
+1. **改系统镜像（永久）**：把 `key 29 CTRL_LEFT` / `key 125 META_LEFT` 写进
+   vendor 分区里的 `qwerty.kl`。Wipe Data、新建 AVD 都不受影响。
+2. **IDC 覆盖（临时，见文末）**：不改镜像，在 `/data` 里放一个 IDC 覆盖；
+   重启不丢，但 Wipe Data 会清掉。
+
+## 适用环境
+
+在以下环境实测：
+
+- macOS（Apple Silicon），Android Emulator 37.3.10
+- AVD：Android 12 / API 31 / arm64，AOSP `default` 系统镜像
+- 镜像路径示例：
+  `~/Library/Android/sdk/system-images/android-31/default/arm64-v8a/system.img`
+
+其他 AOSP 镜像如果 `/vendor/usr/keylayout/qwerty.kl` 也缺少 `key 29` / `key 125`，
+同样适用。先跑 `--dry-run`，脚本会报告能不能找到锚点。
+
+## 为什么改 system.img，不是 vendor.img
+
+很多教程会说去改 `vendor.img`，但这个镜像启用了 DynamicPartition：
+
+```bash
+adb shell cat /sys/block/dm-3/slaves     # -> vda2
+adb shell ls -l /dev/block/by-name/vendor # -> vde1 (vendor.img)
+```
+
+`/vendor` 实际挂载的是 **system.img 里 super 分区的 vendor 逻辑分区**（vda2）。
+根目录的 `vendor.img`（vde1）虽然被内核枚举，但没有被挂载，改它不生效。
+
+脚本会自动处理：
+
+- GPT 里有 `super`：解析 super 的 LP metadata，找到 `vendor` 逻辑分区；
+- 否则：直接使用 GPT 的 `vendor` 分区。
+
+## 用法
+
+```bash
+git clone https://github.com/wzeze-lll/avd-copy-paste-fix.git
+cd avd-copy-paste-fix
+
+IMG="$HOME/Library/Android/sdk/system-images/android-31/default/arm64-v8a/system.img"
+
+# 1. 只读检查：确认找得到 vendor ext4 和 qwerty.kl
+python3 patch_vendor_keylayout.py "$IMG" --dry-run
+
+# 2. 关掉模拟器，然后打补丁（--backup 会另存一份完整镜像，4GB 左右）
+adb emu kill
+python3 patch_vendor_keylayout.py "$IMG" --apply --backup
+
+# 3. 冷启动模拟器，按下面的"验证"
+```
+
+脚本做的事：
+
+- 定位 `qwerty.kl`（本镜像里是 inode 672、2430 字节、单数据块）；
+- 在 `key 54 SHIFT_RIGHT` 后插入两行：
+
+  ```
+  key 29    CTRL_LEFT
+  key 125   META_LEFT
+  ```
+
+- 同时把文件顶部一行注释改短相同的字节数，**保持文件 2430 字节不变**；
+- 只覆写那一个 4 KiB 数据块。inode、目录项、块位图、ext4 校验和、super 的
+  LP metadata 都不会被改动；
+- 写后重新解析镜像读回校验，并确认数据块之外的字节没有变化。
+
+> 模拟器运行时不要改镜像。`adb emu kill` 后等几秒再启动，
+> 否则会遇到 "Running multiple emulators with the same AVD"。
+
+## 验证
+
+```bash
+adb root
+
+# 文件里应该有新加的两行
+adb shell grep -nE 'CTRL_LEFT|META_LEFT' /vendor/usr/keylayout/qwerty.kl
+
+# 应该显示 KeyLayoutFile: /vendor/usr/keylayout/qwerty.kl
+adb shell 'dumpsys input | grep -A10 qwerty2 \
+  | grep -E "KeyLayoutFile|ConfigurationFile"'
+```
+
+然后在宿主上复制一段文字，点一下模拟器窗口（让它获得焦点），按 **⌘V**。
+注意不是 Ctrl+V：Qt 把宿主 Cmd 映射成 Android Ctrl，物理 Ctrl 会被映射成 Meta，
+按 Ctrl+V 什么都不会发生。
+
+## 恢复
+
+```bash
+python3 patch_vendor_keylayout.py "$IMG" --restore system.img.bak.YYYYMMDD-HHMMSS
+# 或者直接 cp 回备份
+```
+
+## 注意
+
+- 修改的是 SDK 共享系统镜像，所有使用该 system image 的 AVD 都会受影响。
+- `sdkmanager` 更新 system-images 包会覆盖补丁，需要重跑脚本。
+- 修改前务必备份；不同镜像/不同 API 的布局可能不同，先用 `--dry-run`。
+- 仅供本地开发和逆向调试使用。
+
+## 附：不改镜像的 IDC 方案
+
+在模拟器运行时执行（需要 `adb root`）：
+
+```bash
+cat > /tmp/Vendor_0627_Product_0001.idc <<'EOF'
+touch.deviceType = touchScreen
+touch.orientationAware = 1
+keyboard.layout = Generic
+keyboard.characterMap = Generic
+keyboard.orientationAware = 0
+keyboard.builtIn = 1
+cursor.mode = navigation
+cursor.orientationAware = 1
+EOF
+
+adb root
+adb shell mkdir -p /data/system/devices/idc
+adb push /tmp/Vendor_0627_Product_0001.idc /data/system/devices/idc/
+adb shell chown system:system /data/system/devices/idc/Vendor_0627_Product_0001.idc
+adb shell chmod 644 /data/system/devices/idc/Vendor_0627_Product_0001.idc
+adb shell 'stop; start'   # 让 InputReader 重新读配置，约 15 秒
+```
+
+文件名必须用**设备标识**（`Vendor_0627_Product_0001`），不能按设备名命名
+（`qwerty2.idc` 会被 `/vendor/usr/idc` 压过）。副作用：Wipe Data 后要重做。

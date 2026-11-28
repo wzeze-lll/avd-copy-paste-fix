@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""
+给 Android 模拟器系统镜像里的 vendor 分区打补丁：
+在 /usr/keylayout/qwerty.kl 中加入 CTRL_LEFT(29) 和 META_LEFT(125) 映射。
+
+背景：Android 12 arm64 模拟器镜像的 qwerty.kl 只映射了 Shift/Alt，没有 Ctrl。
+macOS 上按 ⌘V 时模拟器发给 guest 的是 KEY_LEFTCTRL+V，Ctrl 查不到映射被丢弃，
+于是粘贴变成输入字母 v。把 Ctrl/Meta 补进 vendor 的 qwerty.kl 后，
+即使 Wipe Data / 新建 AVD 也有效（不依赖 /data 里的 IDC 覆盖）。
+
+注意镜像布局（踩过的坑）：
+- SDK 里同时有 vendor.img 和 system.img。DynamicPartition=on 时，guest 的 /vendor
+  实际来自 system.img 里 super 分区的 vendor 逻辑分区（dm 的 slave 是 vda2），
+  vendor.img（vde1）虽然被内核看见，却没有被挂载。所以真正要改的是 system.img
+  里 super → vendor 的 ext4，而不是根目录的 vendor.img。
+- 脚本会自动判断：GPT 有 super 分区就解析 LP metadata 找 vendor 逻辑分区；
+  否则退回直接找 GPT 的 vendor 分区。
+
+原理：
+- vendor ext4 分区里的 qwerty.kl 2430 字节，占 1 个 4 KiB 块。
+- 为了避免改 inode/size/校验和，补丁内容严格保持 2430 字节：
+  插入两行 key 映射，同时把顶部一行注释改短相同的字节数。
+- 只覆写那一个数据块，不触碰目录、inode、位图、LP metadata，所以无需处理
+  metadata_csum；单一 seek+write 也不会影响块外字节。
+
+用法：
+  python3 patch_vendor_keylayout.py --dry-run
+  python3 patch_vendor_keylayout.py --apply --backup    # 建议先备份
+  python3 patch_vendor_keylayout.py --restore backup/system.img.orig
+
+风险：修改的是 SDK 共享系统镜像，所有用该镜像的 AVD 都会变；
+      sdkmanager 更新 system-images 包会覆盖掉，需要重打。
+"""
+import argparse
+import hashlib
+import os
+import shutil
+import struct
+import sys
+import time
+
+DEFAULT_IMG = os.path.expanduser(
+    "~/Library/Android/sdk/system-images/android-31/default/arm64-v8a/system.img"
+)
+TARGET = b"/usr/keylayout/qwerty.kl"
+
+INSERT_AFTER = b"key 54    SHIFT_RIGHT\n"
+INSERT_LINES = b"key 29    CTRL_LEFT\nkey 125   META_LEFT\n"
+COMMENT_LINE = (
+    b"# This file is no longer used as the platform's default keyboard layout.\n"
+)
+NEW_COMMENT = b"# Patched: CTRL/META added."
+
+
+def parse_gpt(img):
+    """返回 {分区名: (起始字节偏移, 字节长度)}。"""
+    with open(img, "rb") as f:
+        f.seek(512)
+        hdr = f.read(92)
+        if hdr[:8] != b"EFI PART":
+            return {}
+        part_lba = struct.unpack_from("<Q", hdr, 72)[0]
+        num = struct.unpack_from("<I", hdr, 80)[0]
+        esz = struct.unpack_from("<I", hdr, 84)[0]
+        f.seek(part_lba * 512)
+        parts = {}
+        for _ in range(num):
+            e = f.read(esz)
+            if e[:16] == b"\0" * 16:
+                continue
+            first_lba, last_lba = struct.unpack_from("<QQ", e, 32)
+            name = e[56:128].decode("utf-16le").rstrip("\0")
+            parts[name] = (first_lba * 512, (last_lba - first_lba + 1) * 512)
+        return parts
+
+
+def find_super_vendor_offset(img, super_off):
+    """在 super 分区里找 vendor 逻辑分区（LP metadata），返回字节偏移。"""
+    header_magic = b"\x30\x50\x4c\x41"  # 0x414C5030
+    with open(img, "rb") as f:
+        f.seek(super_off)
+        head = f.read(64 * 1024)
+        pos = head.find(header_magic)
+        if pos < 0:
+            raise SystemExit("super 里找不到 LP metadata header")
+        meta = super_off + pos
+        f.seek(meta)
+        h = f.read(128)
+        magic, major, _minor, hsize = struct.unpack_from("<IHHI", h, 0)
+        if magic != 0x414C5030:
+            raise SystemExit("LP header magic 不对: %#x" % magic)
+        poff, pnum, pesz = struct.unpack_from("<III", h, 80)
+        eoff, enum, eesz = struct.unpack_from("<III", h, 92)
+        tables = meta + hsize
+        f.seek(tables + poff)
+        ptab = f.read(pnum * pesz)
+        f.seek(tables + eoff)
+        etab = f.read(enum * eesz)
+        for i in range(pnum):
+            e = ptab[i * pesz:(i + 1) * pesz]
+            name = e[:36].split(b"\0")[0].decode()
+            if name != "vendor":
+                continue
+            _attrs, first_extent, num_extents, _group = struct.unpack_from(
+                "<IIII", e, 36
+            )
+            if num_extents != 1:
+                raise SystemExit("vendor 有 %d 个 extent，脚本只处理单 extent" % num_extents)
+            x = etab[first_extent * eesz:(first_extent + 1) * eesz]
+            num_sectors, target_type = struct.unpack_from("<QI", x, 0)
+            target_data = struct.unpack_from("<Q", x, 12)[0]
+            if target_type != 0:
+                raise SystemExit("vendor extent 不是线性映射")
+            print("super vendor: sectors", num_sectors, "target_data", target_data)
+            return super_off + target_data * 512
+    raise SystemExit("super 里没有 vendor 分区")
+
+
+def find_vendor_fs_offset(img):
+    """返回真正被挂载的 vendor ext4 文件系统在镜像里的字节偏移。"""
+    parts = parse_gpt(img)
+    if "super" in parts:
+        print("GPT: 使用 super 分区，偏移", parts["super"][0])
+        return find_super_vendor_offset(img, parts["super"][0])
+    if "vendor" in parts:
+        print("GPT: 直接使用 vendor 分区，偏移", parts["vendor"][0])
+        return parts["vendor"][0]
+    print("没有 GPT，按裸 ext4 处理")
+    return 0
+
+
+class Ext4:
+    def __init__(self, img, part_off):
+        self.img = img
+        self.part = part_off
+        self.f = open(img, "rb")
+        self.f.seek(self.part + 1024)
+        sb = self.f.read(1024)
+        if struct.unpack_from("<H", sb, 56)[0] != 0xEF53:
+            raise SystemExit("不是 ext4 超级块")
+        self.bs = 1024 << struct.unpack_from("<I", sb, 24)[0]
+        self.inode_size = struct.unpack_from("<H", sb, 88)[0]
+        self.incompat = struct.unpack_from("<I", sb, 96)[0]
+        if not self.incompat & 0x40:
+            raise SystemExit("不支持没有 extents 的 ext4")
+        # 4 KiB 块时 GDT 在块 1；1 KiB 块时在块 2
+        gdt_block = 2 if self.bs == 1024 else 1
+        self.f.seek(self.part + gdt_block * self.bs)
+        gd = self.f.read(64)
+        self.inode_table = struct.unpack_from("<I", gd, 8)[0]
+        self.desc_size = 32
+        if self.incompat & 0x80:  # 64BIT
+            self.desc_size = struct.unpack_from("<H", sb, 254)[0] or 64
+            hi = struct.unpack_from("<I", gd, 40)[0]
+            self.inode_table |= hi << 32
+
+    def read_inode(self, ino):
+        off = self.part + self.inode_table * self.bs + (ino - 1) * self.inode_size
+        self.f.seek(off)
+        return self.f.read(self.inode_size)
+
+    @staticmethod
+    def get_size(node):
+        lo = struct.unpack_from("<I", node, 4)[0]
+        hi = struct.unpack_from("<I", node, 108)[0]
+        return lo | (hi << 32)
+
+    def _extent_node(self, ib):
+        magic, entries, _max, depth = struct.unpack_from("<HHHH", ib, 0)
+        if magic != 0xF30A:
+            raise SystemExit("不是 extent 树")
+        out = []
+        if depth == 0:
+            for i in range(entries):
+                o = 12 + i * 12
+                _eb, ln, sh, sl = struct.unpack_from("<IHHI", ib, o)
+                phys = (sh << 32) | sl
+                if ln > 32768:
+                    ln -= 32768
+                out.append((phys, ln))
+        else:
+            for i in range(entries):
+                o = 12 + i * 12
+                _eb, leaf_lo, leaf_hi, _un = struct.unpack_from("<IIHH", ib, o)
+                leaf = (leaf_hi << 32) | leaf_lo
+                self.f.seek(self.part + leaf * self.bs)
+                out += self._extent_node(self.f.read(self.bs))
+        return out
+
+    def extents(self, node):
+        return self._extent_node(node[40:100])
+
+    def read_file(self, node):
+        size = self.get_size(node)
+        data = bytearray()
+        for phys, ln in self.extents(node):
+            self.f.seek(self.part + phys * self.bs)
+            data += self.f.read(min(ln * self.bs, size - len(data)))
+            if len(data) >= size:
+                break
+        return bytes(data[:size])
+
+    def list_dir(self, node):
+        data = self.read_file(node)
+        ents = {}
+        for boff in range(0, len(data), self.bs):
+            blk = data[boff:boff + self.bs]
+            pos = 0
+            while pos + 8 <= len(blk):
+                ino, rec_len, name_len, _ft = struct.unpack_from("<IHBB", blk, pos)
+                if rec_len == 0:
+                    break
+                if ino:
+                    ents[blk[pos + 8:pos + 8 + name_len].decode("utf-8", "replace")] = ino
+                pos += rec_len
+        return ents
+
+    def lookup(self, path):
+        ino = 2
+        node = self.read_inode(ino)
+        for part in path.strip("/").split("/"):
+            if part == "":
+                continue
+            ents = self.list_dir(node)
+            if part not in ents:
+                raise SystemExit("路径不存在: %s" % part)
+            ino = ents[part]
+            node = self.read_inode(ino)
+        return ino, node
+
+    def blocks_of(self, node):
+        """返回 [(物理块号, 逻辑块号)]，按逻辑顺序。"""
+        out = []
+        for i, (phys, ln) in enumerate(self.extents(node)):
+            for j in range(ln):
+                out.append((phys + j, i * 100000 + j))
+        return out
+
+
+def build_patched(orig):
+    if INSERT_AFTER not in orig:
+        raise SystemExit("找不到插入锚点 SHIFT_RIGHT")
+    if COMMENT_LINE not in orig:
+        raise SystemExit("找不到要缩短的注释行")
+    new = orig.replace(INSERT_AFTER, INSERT_AFTER + INSERT_LINES, 1)
+    delta = len(new) - len(orig)
+    need = len(COMMENT_LINE) - delta
+    if need < len(NEW_COMMENT) + 1:
+        raise SystemExit("注释行太短，无法无损保持文件大小")
+    repl = NEW_COMMENT + b" " * (need - len(NEW_COMMENT) - 1) + b"\n"
+    assert len(repl) == need
+    new = new.replace(COMMENT_LINE, repl, 1)
+    if len(new) != len(orig):
+        raise SystemExit("补丁后大小不一致")
+    return new
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("image", nargs="?", default=DEFAULT_IMG)
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--dry-run", action="store_true")
+    g.add_argument("--apply", action="store_true")
+    g.add_argument("--restore", metavar="BACKUP")
+    ap.add_argument("--backup", action="store_true", help="写入前把整个镜像另存一份")
+    args = ap.parse_args()
+
+    if args.restore:
+        if not os.path.exists(args.restore):
+            raise SystemExit("备份不存在: %s" % args.restore)
+        shutil.copy2(args.restore, args.image)
+        print("已恢复:", args.image)
+        return
+
+    part = find_vendor_fs_offset(args.image)
+    fs = Ext4(args.image, part)
+    ino, node = fs.lookup(TARGET.decode())
+    orig = fs.read_file(node)
+    patched = build_patched(orig)
+    blocks = fs.blocks_of(node)
+    if len(blocks) != 1:
+        raise SystemExit("文件跨越 %d 个块，脚本只处理单块文件" % len(blocks))
+    phys_block = blocks[0][0]
+    data_off = part + phys_block * fs.bs
+
+    print("镜像      :", args.image)
+    print("分区偏移  :", part)
+    print("inode     :", ino)
+    print("文件大小  :", len(orig), "->", len(patched))
+    print("数据块    :", phys_block, "偏移", data_off)
+    print("原 sha256 :", sha(orig))
+    print("新 sha256 :", sha(patched))
+    print("原 CTRL_LEFT:", b"CTRL_LEFT" in orig, " 新 CTRL_LEFT:", b"CTRL_LEFT" in patched)
+
+    if args.dry_run:
+        print("dry-run：没有写入")
+        return
+
+    if args.backup:
+        backup = args.image + ".bak." + time.strftime("%Y%m%d-%H%M%S")
+        shutil.copy2(args.image, backup)
+        print("备份      :", backup)
+    else:
+        print("提示      : 没有 --backup，请确认已有镜像备份")
+
+    with open(args.image, "rb") as f:
+        f.seek(data_off)
+        old_block = f.read(fs.bs)
+
+    with open(args.image, "r+b") as f:
+        f.seek(data_off)
+        f.write(patched)
+        f.flush()
+        os.fsync(f.fileno())
+
+    # 校验 1：重新打开镜像，用 ext4 解析器读出文件内容
+    fs2 = Ext4(args.image, part)
+    ino2, node2 = fs2.lookup(TARGET.decode())
+    got = fs2.read_file(node2)
+    assert got == patched, "写后读回不一致"
+
+    # 校验 2：数据块除这 2430 字节外必须逐字节不变
+    with open(args.image, "rb") as f:
+        f.seek(data_off)
+        new_block = f.read(fs.bs)
+    expected = patched + old_block[len(patched):]
+    assert new_block == expected, "数据块内出现意外变化"
+
+    print("写后校验  : ext4 读回一致，块外字节未变")
+    print("完成。冷启动模拟器后验证：dumpsys input | grep -A10 qwerty2")
+
+
+if __name__ == "__main__":
+    main()
