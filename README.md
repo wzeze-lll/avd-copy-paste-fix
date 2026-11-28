@@ -26,6 +26,13 @@
 其他 AOSP 镜像如果 `/vendor/usr/keylayout/qwerty.kl` 也缺少 `key 29` / `key 125`，
 同样适用。先跑 `--dry-run`，脚本会报告能不能找到锚点。
 
+## 依赖
+
+- Python 3.8+，只用标准库，不需要 pip 安装任何东西
+- Android SDK / platform-tools（`adb`）
+- 脚本默认路径是 macOS 的 `~/Library/Android/sdk/...`；其他系统把镜像路径作为参数传进去即可
+- 需要写权限的系统镜像；操作前请确保模拟器已经关闭
+
 ## 为什么改 system.img，不是 vendor.img
 
 很多教程会说去改 `vendor.img`，但这个镜像启用了 DynamicPartition：
@@ -75,9 +82,14 @@ python3 patch_vendor_keylayout.py "$IMG" --apply --backup
 - 只覆写那一个 4 KiB 数据块。inode、目录项、块位图、ext4 校验和、super 的
   LP metadata 都不会被改动；
 - 写后重新解析镜像读回校验，并确认数据块之外的字节没有变化。
+- 检测到文件里已经有 `CTRL_LEFT`/`META_LEFT` 时直接退出，不会重复写入。
 
 > 模拟器运行时不要改镜像。`adb emu kill` 后等几秒再启动，
 > 否则会遇到 "Running multiple emulators with the same AVD"。
+
+> 如果之前用 `-writable-system` 启动过模拟器，AVD 目录里可能留下
+> `system.img.qcow2` / `vendor.img.qcow2`。它们会盖住基础镜像，导致补丁"不生效"。
+> 打补丁前先检查 `~/.android/avd/<AVD>.avd/`，把这两个文件挪走（改名备份）。
 
 ## 验证
 

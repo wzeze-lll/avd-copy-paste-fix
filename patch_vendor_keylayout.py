@@ -36,7 +36,6 @@ import hashlib
 import os
 import shutil
 import struct
-import sys
 import time
 
 DEFAULT_IMG = os.path.expanduser(
@@ -238,10 +237,14 @@ class Ext4:
 
 
 def build_patched(orig):
+    if b"CTRL_LEFT" in orig and b"META_LEFT" in orig:
+        raise SystemExit("qwerty.kl 已包含 CTRL_LEFT/META_LEFT（已打过补丁），不重复写入")
     if INSERT_AFTER not in orig:
-        raise SystemExit("找不到插入锚点 SHIFT_RIGHT")
+        raise SystemExit("找不到插入锚点 SHIFT_RIGHT；镜像版本可能不同")
     if COMMENT_LINE not in orig:
-        raise SystemExit("找不到要缩短的注释行")
+        raise SystemExit(
+            "找不到要缩短的注释行；文件可能已被改过，请先人工检查内容"
+        )
     new = orig.replace(INSERT_AFTER, INSERT_AFTER + INSERT_LINES, 1)
     delta = len(new) - len(orig)
     need = len(COMMENT_LINE) - delta
