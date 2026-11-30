@@ -34,6 +34,7 @@ macOS 上按 ⌘V 时模拟器发给 guest 的是 KEY_LEFTCTRL+V，Ctrl 查不�
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import struct
 import time
@@ -44,7 +45,6 @@ DEFAULT_IMG = os.path.expanduser(
 TARGET = b"/usr/keylayout/qwerty.kl"
 
 INSERT_AFTER = b"key 54    SHIFT_RIGHT\n"
-INSERT_LINES = b"key 29    CTRL_LEFT\nkey 125   META_LEFT\n"
 COMMENT_LINE = (
     b"# This file is no longer used as the platform's default keyboard layout.\n"
 )
@@ -108,6 +108,9 @@ def find_super_vendor_offset(img, super_off):
             x = etab[first_extent * eesz:(first_extent + 1) * eesz]
             num_sectors, target_type = struct.unpack_from("<QI", x, 0)
             target_data = struct.unpack_from("<Q", x, 12)[0]
+            target_source = struct.unpack_from("<I", x, 20)[0]
+            if target_source != 0:
+                raise SystemExit("vendor extent 使用其他 block device，不能按当前镜像偏移写入")
             if target_type != 0:
                 raise SystemExit("vendor extent 不是线性映射")
             print("super vendor: sectors", num_sectors, "target_data", target_data)
@@ -135,9 +138,14 @@ class Ext4:
         self.f = open(img, "rb")
         self.f.seek(self.part + 1024)
         sb = self.f.read(1024)
+        if len(sb) != 1024:
+            raise SystemExit("ext4 超级块不完整")
         if struct.unpack_from("<H", sb, 56)[0] != 0xEF53:
             raise SystemExit("不是 ext4 超级块")
         self.bs = 1024 << struct.unpack_from("<I", sb, 24)[0]
+        if self.bs != 4096:
+            raise SystemExit("脚本只支持 4 KiB ext4 数据块")
+        self.inodes_per_group = struct.unpack_from("<I", sb, 40)[0]
         self.inode_size = struct.unpack_from("<H", sb, 88)[0]
         self.incompat = struct.unpack_from("<I", sb, 96)[0]
         if not self.incompat & 0x40:
@@ -154,6 +162,8 @@ class Ext4:
             self.inode_table |= hi << 32
 
     def read_inode(self, ino):
+        if not 1 <= ino <= self.inodes_per_group:
+            raise SystemExit("inode 不在 group 0，当前解析器不支持，停止处理")
         off = self.part + self.inode_table * self.bs + (ino - 1) * self.inode_size
         self.f.seek(off)
         return self.f.read(self.inode_size)
@@ -169,21 +179,19 @@ class Ext4:
         if magic != 0xF30A:
             raise SystemExit("不是 extent 树")
         out = []
-        if depth == 0:
-            for i in range(entries):
-                o = 12 + i * 12
-                _eb, ln, sh, sl = struct.unpack_from("<IHHI", ib, o)
-                phys = (sh << 32) | sl
-                if ln > 32768:
-                    ln -= 32768
-                out.append((phys, ln))
-        else:
-            for i in range(entries):
-                o = 12 + i * 12
-                _eb, leaf_lo, leaf_hi, _un = struct.unpack_from("<IIHH", ib, o)
-                leaf = (leaf_hi << 32) | leaf_lo
-                self.f.seek(self.part + leaf * self.bs)
-                out += self._extent_node(self.f.read(self.bs))
+        if depth != 0:
+            raise SystemExit("不支持多层 extent 树，停止处理")
+        if entries > (len(ib) - 12) // 12:
+            raise SystemExit("extent 表不完整")
+        expected_logical = 0
+        for i in range(entries):
+            o = 12 + i * 12
+            logical, ln, sh, sl = struct.unpack_from("<IHHI", ib, o)
+            phys = (sh << 32) | sl
+            if ln == 0 or ln > 32768 or logical != expected_logical:
+                raise SystemExit("不支持空洞、未初始化或乱序 extent，停止处理")
+            expected_logical += ln
+            out.append((phys, ln))
         return out
 
     def extents(self, node):
@@ -237,7 +245,14 @@ class Ext4:
 
 
 def build_patched(orig):
-    if b"CTRL_LEFT" in orig and b"META_LEFT" in orig:
+    missing = []
+    for code, name in ((29, b"CTRL_LEFT"), (125, b"META_LEFT")):
+        mappings = re.findall(rb"^\s*key\s+" + str(code).encode() + rb"\s+(\w+)(?:[^\n]*)$", orig, re.M)
+        if len(mappings) > 1 or (mappings and mappings[0] != name):
+            raise SystemExit("key %d 已有冲突或重复映射，请先人工检查" % code)
+        if not mappings:
+            missing.append(b"key " + str(code).encode() + b"    " + name + b"\n")
+    if not missing:
         raise SystemExit("qwerty.kl 已包含 CTRL_LEFT/META_LEFT（已打过补丁），不重复写入")
     if INSERT_AFTER not in orig:
         raise SystemExit("找不到插入锚点 SHIFT_RIGHT；镜像版本可能不同")
@@ -245,7 +260,7 @@ def build_patched(orig):
         raise SystemExit(
             "找不到要缩短的注释行；文件可能已被改过，请先人工检查内容"
         )
-    new = orig.replace(INSERT_AFTER, INSERT_AFTER + INSERT_LINES, 1)
+    new = orig.replace(INSERT_AFTER, INSERT_AFTER + b"".join(missing), 1)
     delta = len(new) - len(orig)
     need = len(COMMENT_LINE) - delta
     if need < len(NEW_COMMENT) + 1:
@@ -324,16 +339,18 @@ def main():
     fs2 = Ext4(args.image, part)
     ino2, node2 = fs2.lookup(TARGET.decode())
     got = fs2.read_file(node2)
-    assert got == patched, "写后读回不一致"
+    if got != patched:
+        raise SystemExit("写后读回不一致，请使用备份恢复")
 
     # 校验 2：数据块除这 2430 字节外必须逐字节不变
     with open(args.image, "rb") as f:
         f.seek(data_off)
         new_block = f.read(fs.bs)
     expected = patched + old_block[len(patched):]
-    assert new_block == expected, "数据块内出现意外变化"
+    if new_block != expected:
+        raise SystemExit("数据块内出现意外变化，请使用备份恢复")
 
-    print("写后校验  : ext4 读回一致，块外字节未变")
+    print("写后校验  : ext4 读回一致，目标数据块内其余字节未变（未全盘比对）")
     print("完成。冷启动模拟器后验证：dumpsys input | grep -A10 qwerty2")
 
 

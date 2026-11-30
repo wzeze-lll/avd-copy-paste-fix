@@ -24,7 +24,7 @@
   `~/Library/Android/sdk/system-images/android-31/default/arm64-v8a/system.img`
 
 其他 AOSP 镜像如果 `/vendor/usr/keylayout/qwerty.kl` 也缺少 `key 29` / `key 125`，
-同样适用。先跑 `--dry-run`，脚本会报告能不能找到锚点。
+需另行核对分区布局、键值和校验机制。先跑 `--dry-run`，通过静态检查也不代表启动与快捷键已验证。
 
 ## 依赖
 
@@ -81,8 +81,8 @@ python3 patch_vendor_keylayout.py "$IMG" --apply --backup
 - 同时把文件顶部一行注释改短相同的字节数，**保持文件 2430 字节不变**；
 - 只覆写那一个 4 KiB 数据块。inode、目录项、块位图、ext4 校验和、super 的
   LP metadata 都不会被改动；
-- 写后重新解析镜像读回校验，并确认数据块之外的字节没有变化。
-- 检测到文件里已经有 `CTRL_LEFT`/`META_LEFT` 时直接退出，不会重复写入。
+- 写后重新解析镜像读回校验，并确认目标数据块内其余字节没有变化；没有执行全盘前后比对。
+- 按实际 `key 29` / `key 125` 映射识别状态；已有一项时只补另一项，两项齐全时退出，冲突或重复映射会拒绝修改。注释中的名称不算映射。
 
 > 模拟器运行时不要改镜像。`adb emu kill` 后等几秒再启动，
 > 否则会遇到 "Running multiple emulators with the same AVD"。
@@ -126,7 +126,7 @@ python3 patch_vendor_keylayout.py "$IMG" --restore system.img.bak.YYYYMMDD-HHMMS
 - 部分镜像启用了严格的 dm-verity/AVB 校验，改完可能拒绝启动；本仓库只在 AOSP
   `default` 镜像上实测，启动失败就用备份恢复。
 - 脚本只处理单 extent、单 4 KiB 数据块、inode 在 group 0 的 `qwerty.kl`；
-  布局不同会在 `--dry-run` 阶段报错，不会盲写。
+  同时拒绝多层 extent 树、空洞、未初始化 extent 和其他 block device 的 LP 映射。布局不同会在解析阶段停止。
 - 仅供本地开发和逆向调试使用。
 
 ## 附：不改镜像的 IDC 方案
@@ -160,3 +160,7 @@ adb shell 'stop; start'   # 让 InputReader 重新读配置，约 15 秒
 
 MIT
 
+
+## 开发检查
+
+`python3 -m unittest discover -p 'test_*.py'` 检查补丁长度、部分映射、冲突映射和不支持的布局。这些合成数据检查不会修改 SDK 镜像，也不等同于模拟器冷启动验证。
