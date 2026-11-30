@@ -37,7 +37,9 @@ import os
 import re
 import shutil
 import struct
-import time
+import sys
+import tempfile
+import stat
 
 DEFAULT_IMG = os.path.expanduser(
     "~/Library/Android/sdk/system-images/android-31/default/arm64-v8a/system.img"
@@ -136,6 +138,7 @@ class Ext4:
         self.img = img
         self.part = part_off
         self.f = open(img, "rb")
+        self.image_size = os.fstat(self.f.fileno()).st_size
         self.f.seek(self.part + 1024)
         sb = self.f.read(1024)
         if len(sb) != 1024:
@@ -165,8 +168,16 @@ class Ext4:
         if not 1 <= ino <= self.inodes_per_group:
             raise SystemExit("inode 不在 group 0，当前解析器不支持，停止处理")
         off = self.part + self.inode_table * self.bs + (ino - 1) * self.inode_size
-        self.f.seek(off)
-        return self.f.read(self.inode_size)
+        return self.read_at(off, self.inode_size)
+
+    def read_at(self, offset, size):
+        if offset < self.part or size < 0 or offset + size > self.image_size:
+            raise SystemExit("文件系统数据超出镜像边界，停止处理")
+        self.f.seek(offset)
+        data = self.f.read(size)
+        if len(data) != size:
+            raise SystemExit("镜像读取不完整，停止处理")
+        return data
 
     @staticmethod
     def get_size(node):
@@ -195,17 +206,22 @@ class Ext4:
         return out
 
     def extents(self, node):
+        if len(node) < 112 or not struct.unpack_from("<I", node, 32)[0] & 0x80000:
+            raise SystemExit("inode 未使用受支持的 extent 布局")
         return self._extent_node(node[40:100])
 
     def read_file(self, node):
         size = self.get_size(node)
+        if size > 64 * 1024 * 1024:
+            raise SystemExit("目录或键位文件异常过大，停止处理")
         data = bytearray()
         for phys, ln in self.extents(node):
-            self.f.seek(self.part + phys * self.bs)
-            data += self.f.read(min(ln * self.bs, size - len(data)))
+            data += self.read_at(self.part + phys * self.bs, min(ln * self.bs, size - len(data)))
             if len(data) >= size:
                 break
-        return bytes(data[:size])
+        if len(data) != size:
+            raise SystemExit("extent 数据不足 inode 声明的文件大小")
+        return bytes(data)
 
     def list_dir(self, node):
         data = self.read_file(node)
@@ -215,8 +231,8 @@ class Ext4:
             pos = 0
             while pos + 8 <= len(blk):
                 ino, rec_len, name_len, _ft = struct.unpack_from("<IHBB", blk, pos)
-                if rec_len == 0:
-                    break
+                if rec_len < 8 or rec_len % 4 or pos + rec_len > len(blk) or name_len > rec_len - 8:
+                    raise SystemExit("目录记录损坏，停止处理")
                 if ino:
                     ents[blk[pos + 8:pos + 8 + name_len].decode("utf-8", "replace")] = ino
                 pos += rec_len
@@ -277,6 +293,68 @@ def sha(b):
     return hashlib.sha256(b).hexdigest()
 
 
+def create_backup(image):
+    # Exclusive creation avoids overwriting a previous backup within one second.
+    fd, backup = tempfile.mkstemp(prefix=os.path.basename(image) + ".bak.",
+                                  dir=os.path.dirname(os.path.abspath(image)))
+    os.close(fd)
+    try:
+        shutil.copy2(image, backup)
+    except BaseException:
+        os.unlink(backup)
+        raise
+    return backup
+
+
+def restore_image(backup, image):
+    # Stage in the same directory so a failed copy cannot truncate the live image.
+    if os.path.exists(image) and os.path.samefile(backup, image):
+        raise SystemExit("备份与目标是同一个文件")
+    fd, staged = tempfile.mkstemp(prefix=".restore-", dir=os.path.dirname(os.path.abspath(image)))
+    os.close(fd)
+    try:
+        shutil.copy2(backup, staged)
+        with open(staged, "rb") as f:
+            os.fsync(f.fileno())
+        os.replace(staged, image)
+    finally:
+        if os.path.exists(staged):
+            os.unlink(staged)
+
+
+def write_patch(image, data_off, block_size, original, patched, verify):
+    if len(original) != len(patched) or not 0 < len(patched) <= block_size:
+        raise SystemExit("补丁大小不合法，停止写入")
+    with open(image, "r+b") as f:
+        if data_off < 0 or data_off + block_size > os.fstat(f.fileno()).st_size:
+            raise SystemExit("目标数据块超出镜像范围，停止写入")
+        f.seek(data_off)
+        old_block = f.read(block_size)
+        if len(old_block) != block_size or old_block[:len(original)] != original:
+            raise SystemExit("镜像在分析后已变化或读取不完整，停止写入")
+        try:
+            f.seek(data_off)
+            if f.write(patched) != len(patched):
+                raise OSError("补丁写入不完整")
+            f.flush()
+            os.fsync(f.fileno())
+            f.seek(data_off)
+            if f.read(block_size) != patched + old_block[len(patched):]:
+                raise OSError("数据块读回不一致")
+            verify()
+        except BaseException:
+            f.seek(data_off)
+            if f.write(old_block) != len(old_block):
+                raise OSError("回滚写入不完整，请从备份恢复")
+            f.flush()
+            os.fsync(f.fileno())
+            f.seek(data_off)
+            if f.read(block_size) != old_block:
+                raise OSError("回滚校验失败，请从备份恢复")
+            print("补丁校验失败：已还原目标数据块；完整恢复请使用备份", file=sys.stderr)
+            raise
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("image", nargs="?", default=DEFAULT_IMG)
@@ -290,13 +368,15 @@ def main():
     if args.restore:
         if not os.path.exists(args.restore):
             raise SystemExit("备份不存在: %s" % args.restore)
-        shutil.copy2(args.restore, args.image)
+        restore_image(args.restore, args.image)
         print("已恢复:", args.image)
         return
 
     part = find_vendor_fs_offset(args.image)
     fs = Ext4(args.image, part)
     ino, node = fs.lookup(TARGET.decode())
+    if not stat.S_ISREG(struct.unpack_from("<H", node)[0]):
+        raise SystemExit("目标不是普通文件，停止处理")
     orig = fs.read_file(node)
     patched = build_patched(orig)
     blocks = fs.blocks_of(node)
@@ -304,6 +384,7 @@ def main():
         raise SystemExit("文件跨越 %d 个块，脚本只处理单块文件" % len(blocks))
     phys_block = blocks[0][0]
     data_off = part + phys_block * fs.bs
+    fs.read_at(data_off, fs.bs)  # dry-run also checks the complete target block.
 
     print("镜像      :", args.image)
     print("分区偏移  :", part)
@@ -315,40 +396,26 @@ def main():
     print("原 CTRL_LEFT:", b"CTRL_LEFT" in orig, " 新 CTRL_LEFT:", b"CTRL_LEFT" in patched)
 
     if args.dry_run:
+        fs.f.close()
         print("dry-run：没有写入")
         return
 
     if args.backup:
-        backup = args.image + ".bak." + time.strftime("%Y%m%d-%H%M%S")
-        shutil.copy2(args.image, backup)
+        backup = create_backup(args.image)
         print("备份      :", backup)
     else:
         print("提示      : 没有 --backup，请确认已有镜像备份")
 
-    with open(args.image, "rb") as f:
-        f.seek(data_off)
-        old_block = f.read(fs.bs)
-
-    with open(args.image, "r+b") as f:
-        f.seek(data_off)
-        f.write(patched)
-        f.flush()
-        os.fsync(f.fileno())
-
-    # 校验 1：重新打开镜像，用 ext4 解析器读出文件内容
-    fs2 = Ext4(args.image, part)
-    ino2, node2 = fs2.lookup(TARGET.decode())
-    got = fs2.read_file(node2)
-    if got != patched:
-        raise SystemExit("写后读回不一致，请使用备份恢复")
-
-    # 校验 2：数据块除这 2430 字节外必须逐字节不变
-    with open(args.image, "rb") as f:
-        f.seek(data_off)
-        new_block = f.read(fs.bs)
-    expected = patched + old_block[len(patched):]
-    if new_block != expected:
-        raise SystemExit("数据块内出现意外变化，请使用备份恢复")
+    fs.f.close()
+    def verify():
+        fs2 = Ext4(args.image, part)
+        try:
+            _, node2 = fs2.lookup(TARGET.decode())
+            if fs2.read_file(node2) != patched:
+                raise SystemExit("写后 ext4 读回不一致")
+        finally:
+            fs2.f.close()
+    write_patch(args.image, data_off, fs.bs, orig, patched, verify)
 
     print("写后校验  : ext4 读回一致，目标数据块内其余字节未变（未全盘比对）")
     print("完成。冷启动模拟器后验证：dumpsys input | grep -A10 qwerty2")
