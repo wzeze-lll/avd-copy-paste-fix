@@ -175,3 +175,9 @@ MIT
 - `--restore` 先在目标目录写入临时文件，再替换目标；复制失败不会先截断现有镜像。恢复时需要容纳一份完整临时镜像的可用空间。
 
 测试会在临时目录生成一个小型 ext4 镜像，完整执行 dry-run、apply、重复补丁拒绝及 restore，并对整个文件逐字节比较；也覆盖损坏数据、校验失败回滚和恢复复制失败。不读取或修改本机 SDK。以上检查不等于真实 AVD 冷启动或 AVB 校验通过；操作真实镜像前请退出使用该镜像的模拟器。
+
+### 元数据与分区范围
+
+依据 [AOSP 的 LP 格式定义](https://android.googlesource.com/platform/system/core/+/refs/heads/main/fs_mgr/liblp/include/liblp/metadata_format.h)，解析时核对 LP header/tables 的 SHA-256、支持的版本、表项和 extent 索引及 block device 数据范围。GPT 表大小、分区范围和重名也会检查；ext4 读取被限制在选定 vendor 分区内，不能读取相邻分区作为文件内容。表数据设置 64 MiB 上限，超出时拒绝处理。
+
+损坏或不支持的主元数据会停止处理，不自动尝试备用槽位。此脚本不是通用 GPT/LP 修复器，不验证全部 GPT CRC、几何副本或每个文件系统特性，也不支持活动快照/槽位标记的 vendor 分区。合成元数据测试只覆盖声明支持的解析路径和拒绝条件，实际系统镜像仍需先备份、dry-run 并冷启动验证。

@@ -60,9 +60,14 @@ def parse_gpt(img):
         hdr = f.read(92)
         if hdr[:8] != b"EFI PART":
             return {}
+        if len(hdr) != 92:
+            raise SystemExit("GPT header 不完整")
+        image_size = os.fstat(f.fileno()).st_size
         part_lba = struct.unpack_from("<Q", hdr, 72)[0]
         num = struct.unpack_from("<I", hdr, 80)[0]
         esz = struct.unpack_from("<I", hdr, 84)[0]
+        if esz < 128 or esz > 4096 or esz % 128 or num * esz > 64 * 1024 * 1024 or part_lba * 512 + num * esz > image_size:
+            raise SystemExit("GPT 分区表大小或边界不合法")
         f.seek(part_lba * 512)
         parts = {}
         for _ in range(num):
@@ -70,43 +75,85 @@ def parse_gpt(img):
             if e[:16] == b"\0" * 16:
                 continue
             first_lba, last_lba = struct.unpack_from("<QQ", e, 32)
-            name = e[56:128].decode("utf-16le").rstrip("\0")
+            if first_lba > last_lba or (last_lba + 1) * 512 > image_size:
+                raise SystemExit("GPT 分区超出镜像边界")
+            try:
+                name = e[56:128].decode("utf-16le").rstrip("\0")
+            except UnicodeDecodeError:
+                raise SystemExit("GPT 分区名称编码损坏")
+            if name in parts:
+                raise SystemExit("GPT 分区名称重复，不能确定目标")
             parts[name] = (first_lba * 512, (last_lba - first_lba + 1) * 512)
         return parts
 
 
-def find_super_vendor_offset(img, super_off):
-    """在 super 分区里找 vendor 逻辑分区（LP metadata），返回字节偏移。"""
+def find_super_vendor_region(img, super_off, super_size=None):
+    """在 super 分区里找 vendor 逻辑分区（LP metadata），返回 (字节偏移, 字节长度)。"""
     header_magic = b"\x30\x50\x4c\x41"  # 0x414C5030
     with open(img, "rb") as f:
+        image_size = os.fstat(f.fileno()).st_size
+        super_size = image_size - super_off if super_size is None else super_size
+        if super_off < 0 or super_size <= 0 or super_off + super_size > image_size:
+            raise SystemExit("super 分区边界不合法")
+        super_end = super_off + super_size
         f.seek(super_off)
-        head = f.read(64 * 1024)
+        head = f.read(min(64 * 1024, super_size))
         pos = head.find(header_magic)
         if pos < 0:
             raise SystemExit("super 里找不到 LP metadata header")
         meta = super_off + pos
         f.seek(meta)
         h = f.read(128)
-        magic, major, _minor, hsize = struct.unpack_from("<IHHI", h, 0)
+        if len(h) != 128 or meta + 128 > super_end:
+            raise SystemExit("LP header 不完整")
+        magic, major, minor, hsize = struct.unpack_from("<IHHI", h, 0)
+        if major != 10 or minor > 2 or hsize != (256 if minor >= 2 else 128) or meta + hsize > super_end:
+            raise SystemExit("不支持该 LP header 版本或大小")
+        f.seek(meta)
+        h = f.read(hsize)
+        expected_hash = h[12:44]
+        if hashlib.sha256(h[:12] + bytes(32) + h[44:]).digest() != expected_hash:
+            raise SystemExit("LP header 校验和不匹配")
         if magic != 0x414C5030:
             raise SystemExit("LP header magic 不对: %#x" % magic)
         poff, pnum, pesz = struct.unpack_from("<III", h, 80)
         eoff, enum, eesz = struct.unpack_from("<III", h, 92)
+        table_size = struct.unpack_from("<I", h, 44)[0]
         tables = meta + hsize
-        f.seek(tables + poff)
-        ptab = f.read(pnum * pesz)
-        f.seek(tables + eoff)
-        etab = f.read(enum * eesz)
+        if table_size > 64 * 1024 * 1024 or tables + table_size > super_end:
+            raise SystemExit("LP tables 超出分区边界或大小限制")
+        f.seek(tables)
+        table_data = f.read(table_size)
+        if hashlib.sha256(table_data).digest() != h[48:80]:
+            raise SystemExit("LP tables 校验和不匹配")
+        def table(offset, count, entry_size, minimum):
+            if entry_size < minimum or offset + count * entry_size > table_size:
+                raise SystemExit("LP 表记录大小或边界不合法")
+            return table_data[offset:offset + count * entry_size]
+        ptab = table(poff, pnum, pesz, 52)
+        etab = table(eoff, enum, eesz, 24)
+        boff, bnum, besz = struct.unpack_from("<III", h, 116)
+        btab = table(boff, bnum, besz, 64)
+        if bnum < 1:
+            raise SystemExit("LP 缺少 block device 表")
+        first_sector = struct.unpack_from("<Q", btab, 0)[0]
+        device_size = struct.unpack_from("<Q", btab, 16)[0]
+        if device_size > super_size or first_sector * 512 < pos + hsize + table_size:
+            raise SystemExit("LP block device 布局与 super 边界不一致")
         for i in range(pnum):
             e = ptab[i * pesz:(i + 1) * pesz]
-            name = e[:36].split(b"\0")[0].decode()
-            if name != "vendor":
+            name = e[:36].split(b"\0")[0]
+            if name != b"vendor":
                 continue
             _attrs, first_extent, num_extents, _group = struct.unpack_from(
                 "<IIII", e, 36
             )
             if num_extents != 1:
                 raise SystemExit("vendor 有 %d 个 extent，脚本只处理单 extent" % num_extents)
+            if first_extent >= enum:
+                raise SystemExit("vendor extent 索引超出表范围")
+            if _attrs & ~1:
+                raise SystemExit("不支持带槽位、快照或禁用标记的 vendor 分区")
             x = etab[first_extent * eesz:(first_extent + 1) * eesz]
             num_sectors, target_type = struct.unpack_from("<QI", x, 0)
             target_data = struct.unpack_from("<Q", x, 12)[0]
@@ -115,39 +162,53 @@ def find_super_vendor_offset(img, super_off):
                 raise SystemExit("vendor extent 使用其他 block device，不能按当前镜像偏移写入")
             if target_type != 0:
                 raise SystemExit("vendor extent 不是线性映射")
+            if num_sectors == 0 or target_data < first_sector or (target_data + num_sectors) * 512 > device_size:
+                raise SystemExit("vendor extent 超出 block device 数据区域")
             print("super vendor: sectors", num_sectors, "target_data", target_data)
-            return super_off + target_data * 512
+            return super_off + target_data * 512, num_sectors * 512
     raise SystemExit("super 里没有 vendor 分区")
 
 
-def find_vendor_fs_offset(img):
+def find_vendor_fs_region(img):
     """返回真正被挂载的 vendor ext4 文件系统在镜像里的字节偏移。"""
     parts = parse_gpt(img)
     if "super" in parts:
         print("GPT: 使用 super 分区，偏移", parts["super"][0])
-        return find_super_vendor_offset(img, parts["super"][0])
+        return find_super_vendor_region(img, *parts["super"])
     if "vendor" in parts:
         print("GPT: 直接使用 vendor 分区，偏移", parts["vendor"][0])
-        return parts["vendor"][0]
+        return parts["vendor"]
     print("没有 GPT，按裸 ext4 处理")
-    return 0
+    return 0, os.path.getsize(img)
+
+
+def find_vendor_fs_offset(img):
+    return find_vendor_fs_region(img)[0]
+
+
+def find_super_vendor_offset(img, super_off):
+    return find_super_vendor_region(img, super_off)[0]
 
 
 class Ext4:
-    def __init__(self, img, part_off):
+    def __init__(self, img, part_off, part_size=None):
         self.img = img
         self.part = part_off
         self.f = open(img, "rb")
         self.image_size = os.fstat(self.f.fileno()).st_size
-        self.f.seek(self.part + 1024)
-        sb = self.f.read(1024)
+        self.part_end = self.image_size if part_size is None else part_off + part_size
+        if self.part < 0 or self.part_end > self.image_size or self.part_end <= self.part:
+            self.f.close()
+            raise SystemExit("ext4 分区边界不合法")
+        sb = self.read_at(self.part + 1024, 1024)
         if len(sb) != 1024:
             raise SystemExit("ext4 超级块不完整")
         if struct.unpack_from("<H", sb, 56)[0] != 0xEF53:
             raise SystemExit("不是 ext4 超级块")
-        self.bs = 1024 << struct.unpack_from("<I", sb, 24)[0]
-        if self.bs != 4096:
+        log_bs = struct.unpack_from("<I", sb, 24)[0]
+        if log_bs != 2:
             raise SystemExit("脚本只支持 4 KiB ext4 数据块")
+        self.bs = 4096
         self.inodes_per_group = struct.unpack_from("<I", sb, 40)[0]
         self.inode_size = struct.unpack_from("<H", sb, 88)[0]
         self.incompat = struct.unpack_from("<I", sb, 96)[0]
@@ -155,8 +216,7 @@ class Ext4:
             raise SystemExit("不支持没有 extents 的 ext4")
         # 4 KiB 块时 GDT 在块 1；1 KiB 块时在块 2
         gdt_block = 2 if self.bs == 1024 else 1
-        self.f.seek(self.part + gdt_block * self.bs)
-        gd = self.f.read(64)
+        gd = self.read_at(self.part + gdt_block * self.bs, 64)
         self.inode_table = struct.unpack_from("<I", gd, 8)[0]
         self.desc_size = 32
         if self.incompat & 0x80:  # 64BIT
@@ -171,8 +231,8 @@ class Ext4:
         return self.read_at(off, self.inode_size)
 
     def read_at(self, offset, size):
-        if offset < self.part or size < 0 or offset + size > self.image_size:
-            raise SystemExit("文件系统数据超出镜像边界，停止处理")
+        if offset < self.part or size < 0 or offset + size > self.part_end:
+            raise SystemExit("文件系统数据超出分区边界，停止处理")
         self.f.seek(offset)
         data = self.f.read(size)
         if len(data) != size:
@@ -372,8 +432,8 @@ def main():
         print("已恢复:", args.image)
         return
 
-    part = find_vendor_fs_offset(args.image)
-    fs = Ext4(args.image, part)
+    part, part_size = find_vendor_fs_region(args.image)
+    fs = Ext4(args.image, part, part_size)
     ino, node = fs.lookup(TARGET.decode())
     if not stat.S_ISREG(struct.unpack_from("<H", node)[0]):
         raise SystemExit("目标不是普通文件，停止处理")
@@ -408,7 +468,7 @@ def main():
 
     fs.f.close()
     def verify():
-        fs2 = Ext4(args.image, part)
+        fs2 = Ext4(args.image, part, part_size)
         try:
             _, node2 = fs2.lookup(TARGET.decode())
             if fs2.read_file(node2) != patched:
